@@ -2,6 +2,7 @@
 build_node.builders.base_rpm_builder_tests module unit tests.
 """
 
+import ast
 import copy
 import logging
 import os
@@ -56,14 +57,16 @@ class TestConfigureMockNpmProxy(TestCase):
         """
         Extracts an environment file content from a mock configuration file.
         """
-        regex = r'config_opts\["files"\]\["{0}"\]\s*?=\s*?"""(.*?)"""'.format(
-            file_name
+        regex = (
+            r'config_opts\["files"\]\["{0}"\]\s*?=\s*?'
+            r'("""(?:\\.|[^"\\]|"(?!""))*""")'.format(file_name)
         )
         re_rslt = re.search(regex, config, flags=re.MULTILINE | re.DOTALL)
         self.assertIsNotNone(
             re_rslt, '{0} mock file is not found'.format(file_name)
         )
-        return re_rslt.group(1)
+        # the file content is an escaped Python string literal
+        return ast.literal_eval(re_rslt.group(1))
 
     def __validate_npm_config(self, npm_config):
         """Validates npm configuration file proxy options."""
