@@ -14,7 +14,6 @@ import urllib.parse
 from distutils.dir_util import copy_tree
 from typing import Optional, Tuple
 
-import rpm
 import validators
 from albs_build_lib.builder.base_builder import BaseBuilder, measure_stage
 from albs_build_lib.builder.mock.error_detector import build_log_excluded_arch
@@ -44,14 +43,15 @@ from albs_common_lib.utils.git_utils import (
 from albs_common_lib.utils.index_utils import extract_metadata
 from albs_common_lib.utils.ported import to_unicode
 from albs_common_lib.utils.rpm_utils import unpack_src_rpm
-from albs_common_lib.utils.spec_parser import SpecParser, SpecPatch, SpecSource
-from pyrpm.spec import Spec, replace_macros
+from albs_common_lib.utils.spec_parser import SpecSource
 
 from build_node.utils.git_sources_utils import (
     AlmaSourceDownloader,
     CentpkgDowloader,
     FedpkgDownloader,
 )
+from build_node.utils.mock_options import validate_platform_data
+from build_node.utils.spec_utils import expand_arch_list, parse_spec_sources
 
 from .. import build_node_globals as node_globals
 
@@ -60,12 +60,12 @@ from .. import build_node_globals as node_globals
 MODSIGN_CONTENT = r"""
 %__brp_kmod_sign %{expand:[ ! -d "$RPM_BUILD_ROOT/lib/modules/" ] || find "$RPM_BUILD_ROOT/lib/modules/" -type f -name '*.ko' -print0 | xargs -0 -r -I{} /usr/local/bin/modsign %{modsign_os} {} }
 %__brp_kmod_post_sign_process %{expand:[ ! -d "$RPM_BUILD_ROOT/lib/modules/" ] || find "$RPM_BUILD_ROOT/lib/modules/" -type f -name '*.ko.*' -delete}
-%__spec_install_post \\
-        %{?__debug_package:%{__debug_install_post}} \\
-        %{__arch_install_post} \\
-        %{__os_install_post} \\
-        %{__brp_kmod_sign} \\
-        %{__brp_kmod_post_sign_process} \\
+%__spec_install_post \
+        %{?__debug_package:%{__debug_install_post}} \
+        %{__arch_install_post} \
+        %{__os_install_post} \
+        %{__brp_kmod_sign} \
+        %{__brp_kmod_post_sign_process} \
         %{nil}
 """
 MODSIGN_MACROS_PATH = 'etc/rpm/macros.modsign'
@@ -229,6 +229,7 @@ class BaseRPMBuilder(BaseBuilder):
         #       e.g. `securelve.spec` for `cagefs` project
         src_suffix_dir = None
         try:
+            validate_platform_data(self.task.platform.data)
             centos_sources_downloaded = False
             alma_sources_downloaded = False
             fedora_sources_downloaded = False
@@ -523,47 +524,27 @@ class BaseRPMBuilder(BaseBuilder):
         spec_file_name = os.path.basename(spec_path)
         new_spec_path = os.path.join(output_dir, spec_file_name)
         shutil.copy(spec_path, new_spec_path)
+        # NOTE: the spec file and the macro definitions come from the task
+        #       creator, so they must never be evaluated by librpm on the
+        #       host. The spec file is only parsed textually here, the real
+        #       processing happens inside the mock chroot.
         try:
-            self.logger.debug("Trying to use SpecParser")
-            defs = self.task.platform.data.get('definitions', {}).copy()
-            sources_dir = os.path.join(git_sources_dir, 'SOURCES')
-            if os.path.exists(sources_dir):
-                defs['_sourcedir'] = sources_dir
-            try:
-                parsed_spec = SpecParser(
-                    spec_path, defs
+            defs = self.task.platform.data.get('definitions') or {}
+            parsed_spec = parse_spec_sources(spec_path, defs)
+            sources = parsed_spec.sources
+            patches = parsed_spec.patches
+            if parsed_spec.unresolved:
+                self.logger.warning(
+                    'Sources which need spec file evaluation are expected '
+                    'to be in the right place already: %s',
+                    ', '.join(parsed_spec.unresolved),
                 )
-            except Exception as exc:
-                self.logger.debug(
-                    'Error: %s. Trying to use SpecParser with different '
-                    '_sourcedir: %s',
-                    str(exc),
-                    git_sources_dir
-                )
-                defs['_sourcedir'] = git_sources_dir
-                parsed_spec = SpecParser(
-                    spec_path, defs
-                )
-            sources = parsed_spec.source_package.sources
-            patches = parsed_spec.source_package.patches
-        except Exception as exc:
-            self.logger.debug("SpecParser failed: %s", str(exc))
-            try:
-                parsed_spec = Spec.from_file(spec_path)
-                sources = [
-                    SpecSource(replace_macros(s, parsed_spec), position)
-                    for position, s in enumerate(parsed_spec.sources)
-                ]
-                patches = [
-                    SpecPatch(replace_macros(p, parsed_spec), position)
-                    for position, p in enumerate(parsed_spec.patches)
-                ]
-            except Exception:
-                self.logger.exception(
-                    "Can't parse spec file, expecting all sources"
-                    " to be in the right place already"
-                )
-                return new_spec_path
+        except Exception:
+            self.logger.exception(
+                "Can't parse spec file, expecting all sources"
+                " to be in the right place already"
+            )
+            return new_spec_path
         tarball_path = None
         try:
             for source in itertools.chain(sources, patches):
@@ -603,10 +584,15 @@ class BaseRPMBuilder(BaseBuilder):
                     download_file(source.name, output_dir)
                 if source.position == 0 and isinstance(source, SpecSource):
                     tarball_path = os.path.join(output_dir, file_name)
-            if tarball_path is not None and not os.path.exists(tarball_path):
+            if (
+                tarball_path is not None
+                and not os.path.exists(tarball_path)
+                and parsed_spec.name
+                and parsed_spec.version
+            ):
                 tarball_prefix = '{0}-{1}/'.format(
-                    parsed_spec.source_package.name,
-                    parsed_spec.source_package.version,
+                    parsed_spec.name,
+                    parsed_spec.version,
                 )
                 git_ref = self.task.ref.git_ref
                 git_repo.archive(
@@ -637,8 +623,10 @@ class BaseRPMBuilder(BaseBuilder):
         mock_defines : dict or None
             Mock definitions.
         """
-        parser = SpecParser(spec_file, mock_defines)
-        for source in parser.source_package.sources:
+        # NOTE: sources which can't be resolved without evaluating the spec
+        #       file aren't downloaded here
+        parsed_spec = parse_spec_sources(spec_file, mock_defines)
+        for source in parsed_spec.sources:
             parsed_url = urllib.parse.urlparse(source.name)
             if parsed_url.scheme == '':
                 continue
@@ -917,7 +905,9 @@ class BaseRPMBuilder(BaseBuilder):
         meta = extract_metadata(srpm_path)
 
         def get_expanded_value(field):
-            return rpm.expandMacro(' '.join(meta.get(field, ()))).split()
+            # header values come from a user controlled spec file, they
+            # must not be passed to rpm.expandMacro as is
+            return expand_arch_list(meta.get(field, ()))
 
         exclusive_arch = get_expanded_value('exclusivearch')
         exclude_arch = get_expanded_value('excludearch')
